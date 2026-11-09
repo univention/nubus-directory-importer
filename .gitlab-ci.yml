@@ -16,11 +16,7 @@ include:
       - "jobs/package-and-publish-helm-charts-external.yaml"
       - "jobs/check-debian-updates.yaml"
       - "templates/sonarqube.yaml"
-
-  - project: "univention/infrastructure/docker-services"
-    ref: "master"
-    file:
-      - "dind.yml"
+      - "templates/compose-test.yaml"
   - component: "$CI_SERVER_FQDN/univention/dev/nubus-for-k8s/common-ci/vul-man@v1.73.0"
     inputs:
       helm_chart_name: "directory-importer"
@@ -80,23 +76,19 @@ test-chart-directory-importer:
     - pytest tests/helm_unit
 
 test-e2e-with-active-directory:
+  extends: ".compose-test"
   stage: test
   # This blocks the job from being run by two pipelines simultaneously
   resource_group: proxmox-ad
-  extends: .dind
-  image: "${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/docker:24.0.9@sha256:9b17a9f25adf17b88d0a013b4f00160754adf4b07ccbe9986664a49886c2c98e"
-  rules: &rules_dind
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
-      when: "never"
-    - if: '$GITLAB_USER_ID == $RENOVATE_USER_ID && $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS !~ /Renovate run dind/'
-      when: "manual"
-    - when: "on_success"
   variables:
     PROXMOX_HOST: "proxmox.knut.univention.de"
     PROXMOX_NODE: "uni-pve-01"
     PROXMOX_VMID: "204"
     PROXMOX_BASE_SNAPSHOT_NAME: "base"
     AD_HOST: "WIN-N8V5GD1V1L.ad.test"
+    COMPOSE_TEST_DIR: "tests"
+    # The test service starts udm-data-loader through depends_on and waits for it to finish.
+    COMPOSE_TEST_SERVICES: "ldap-server udm-rest-api"
   before_script:
     # Start VM
     - apk add --no-cache curl jq iputils
@@ -130,72 +122,37 @@ test-e2e-with-active-directory:
       export AD_IP
     - until ping -c 1 -W 1 "$AD_HOST"; do sleep 1; done
     - echo "Active Directory Windows VM is up"
-    # Prepare for the tests
-    - cd tests
-    - cat ${E2E_DIRECTORY_IMPORTER_CONFIG} > e2e/importer-config.yaml
-    # Allow that the Docker API version is negotiated between client and server
-    - unset DOCKER_API_VERSION
-    - export IMAGE_TAG=${RELEASE_VERSION}
-    - echo -e "\e[0Ksection_start:`date +%s`:docker_debug[collapsed=true]\r\e[0KDocker version details"
-    - echo $IMAGE_TAG
-    - docker version
-    - echo -e "\e[0Ksection_end:`date +%s`:docker_debug\r\e[0K"
-    - echo -e "\e[0Ksection_start:`date +%s`:docker_compose_config[collapsed=true]\r\e[0KDocker Compose configuration"
-    - docker compose config test
-    - echo -e "\e[0Ksection_end:`date +%s`:docker_compose_config\r\e[0K"
-    - docker compose build udm-rest-api udm-data-loader
-    - docker compose up --no-build --quiet-pull --wait --wait-timeout 60 ldap-server udm-rest-api udm-data-loader
+    - cat ${E2E_DIRECTORY_IMPORTER_CONFIG} > tests/e2e/importer-config.yaml
+    - !reference [".build-test-stack", "script"]
+    - !reference [".compose-test", "before_script"]
   script:
     - docker compose run --quiet-pull test -- pytest tests/e2e --connector-config=tests/e2e/importer-config.yaml
   after_script:
-    - docker logs ldap-server >& ldap-server.log
-    - docker logs udm-rest-api >& udm-rest-api.log
-    - docker compose down --volumes
+    - !reference [".compose-test", "after_script"]
     - echo "Shutting down Windows VM"
     - PVE_API="https://${PROXMOX_HOST}:443/api2/json"
     - 'PVE_AUTH="Authorization: PVEAPIToken=${PROXMOX_API_TOKEN_ID}=${PROXMOX_API_TOKEN_SECRET}"'
     - curl -sSk -f --connect-timeout 10 --header "${PVE_AUTH}" -X POST "${PVE_API}/nodes/${PROXMOX_NODE}/qemu/${PROXMOX_VMID}/status/stop"
-  artifacts:
-    paths:
-      - ldap-server.log
-      - udm-rest-api.log
-    expire_in: "1 day"
-    when: "always"
-    expose_as: "docker compose server logs"
   allow_failure: true
 
 test-unit-and-integration::
+  extends: ".compose-test"
   stage: test
-  extends: .dind
-  image: "${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/docker:24.0.9@sha256:9b17a9f25adf17b88d0a013b4f00160754adf4b07ccbe9986664a49886c2c98e"
-  rules: *rules_dind
+  variables:
+    COMPOSE_TEST_DIR: "tests"
+    # The test service starts udm-data-loader through depends_on and waits for it to finish.
+    COMPOSE_TEST_SERVICES: "ldap-server udm-rest-api"
   before_script:
-    - cd tests
-    # Allow that the Docker API version is negotiated between client and server
-    - unset DOCKER_API_VERSION
-    - export IMAGE_TAG=${RELEASE_VERSION}
-    - echo -e "\e[0Ksection_start:`date +%s`:docker_debug[collapsed=true]\r\e[0KDocker version details"
-    - echo $IMAGE_TAG
-    - docker version
-    - echo -e "\e[0Ksection_end:`date +%s`:docker_debug\r\e[0K"
-    - echo -e "\e[0Ksection_start:`date +%s`:docker_compose_config[collapsed=true]\r\e[0KDocker Compose configuration"
-    - docker compose config test
-    - echo -e "\e[0Ksection_end:`date +%s`:docker_compose_config\r\e[0K"
-    - docker compose build udm-rest-api udm-data-loader
-    - docker compose up --no-build --quiet-pull --wait --wait-timeout 60 ldap-server udm-rest-api udm-data-loader
+    - !reference [".build-test-stack", "script"]
+    - !reference [".compose-test", "before_script"]
   script:
     - docker compose run --quiet-pull test -- pytest tests/unit tests/integration
-  after_script:
-    - docker logs ldap-server >& ldap-server.log
-    - docker logs udm-rest-api >& udm-rest-api.log
-    - docker compose down --volumes
-  artifacts:
-    paths:
-      - ldap-server.log
-      - udm-rest-api.log
-    expire_in: "1 day"
-    when: "always"
-    expose_as: "docker compose server logs"
+
+# udm-rest-api and udm-data-loader add the OX extension to released images; no job pushes them.
+.build-test-stack:
+  script:
+    - unset DOCKER_API_VERSION
+    - docker compose --file tests/docker-compose.yml build udm-rest-api udm-data-loader
 
 sonarqube:
   extends: .sonarqube

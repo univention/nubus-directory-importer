@@ -20,6 +20,8 @@ repos:
       - id: "check-yaml"
         args:
           - "--allow-multiple-documents"
+          # Allow custom tags like GitLab's "!reference" tag.
+          - "--unsafe"
         exclude: "^helm/.+/(templates|data-files)/|^udm/udm-data-loader/"
       # "fix end of files"
       - id: "end-of-file-fixer"
