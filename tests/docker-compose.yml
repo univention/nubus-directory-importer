@@ -22,7 +22,7 @@ services:
       # The AD VM's IP is DHCP-assigned and discovered at runtime by the e2e job (see
       # .gitlab-ci.yml), which exports AD_HOST/AD_IP before calling docker compose. Other
       # jobs (e.g. unit/integration) share this compose file but don't set AD_IP, so fall
-      # back to a harmless placeholder rather than failing with an empty add-host.
+      # back to a harmless placeholder rather than failing with an empty AD_HOST.
       - "${AD_HOST:-WIN-N8V5GD1V1L.ad.test}:${AD_IP:-127.0.0.1}"
 
   udm-data-loader:
