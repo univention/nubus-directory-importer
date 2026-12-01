@@ -82,7 +82,7 @@ test-chart-directory-importer:
 test-e2e-with-active-directory:
   stage: test
   # This blocks the job from being runned by two pipelines simultaneously
-  resource_group: kvm
+  resource_group: proxmox-ad
   extends: .dind
   image: "${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/docker:24.0.9@sha256:9b17a9f25adf17b88d0a013b4f00160754adf4b07ccbe9986664a49886c2c98e"
   rules: &rules_dind
@@ -92,21 +92,42 @@ test-e2e-with-active-directory:
       when: "manual"
     - when: "on_success"
   variables:
-    KVM_SERVER: "skurup.knut.univention.de"
-    KVM_USER: "build"
-    KVM_VM_NAME: "nubus_W2k19AD_directory_importer"
-    KVM_BASE_SNAPSHOT_NAME: "base"
+    PROXMOX_HOST: "proxmox.knut.univention.de"
+    PROXMOX_NODE: "uni-pve-01"
+    PROXMOX_VMID: "204"
+    PROXMOX_BASE_SNAPSHOT_NAME: "base"
     AD_HOST: "WIN-N8V5GD1V1L.ad.test"
-    AD_IP: "10.207.116.197"
   before_script:
     # Start VM
-    - echo "${AD_IP} ${AD_HOST}" >> /etc/hosts
-    - apk add iputils-ping
-    - chmod 400 ${KVM_BUILD_SSH_KEY}
+    - apk add --no-cache curl jq iputils
+    - PVE_API="https://${PROXMOX_HOST}:443/api2/json"
+    - 'PVE_AUTH="Authorization: PVEAPIToken=${PROXMOX_API_TOKEN_ID}=${PROXMOX_API_TOKEN_SECRET}"'
+    - |
+      pve_api () {
+        if ! OUT=$(curl -sSk -f --connect-timeout 10 --header "${PVE_AUTH}" "$@" 2>&1); then
+          echo "Proxmox API call failed: curl $* -> ${OUT}" >&2
+          return 1
+        fi
+        echo "$OUT"
+      }
     - echo "Reverting VM to base snapshot (this turns the VM on)"
-    - ssh -i ${KVM_BUILD_SSH_KEY} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${KVM_USER}@${KVM_SERVER} "virsh snapshot-revert ${KVM_VM_NAME} ${KVM_BASE_SNAPSHOT_NAME}"
-    # The VM is started by the state of the snapshot
-    # - ssh -i ${KVM_BUILD_SSH_KEY} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${KVM_USER}@${KVM_SERVER} "virsh start ${KVM_VM_NAME}"
+    - pve_api -X POST "${PVE_API}/nodes/${PROXMOX_NODE}/qemu/${PROXMOX_VMID}/snapshot/${PROXMOX_BASE_SNAPSHOT_NAME}/rollback"
+    # The VM's network is DHCP-assigned, so the IP is only known after it has booted;
+    - |
+      echo "Waiting for the Windows VM's guest agent to report an IP"
+      AD_IP=""
+      for i in $(seq 1 60); do
+        IFACES=$(pve_api "${PVE_API}/nodes/${PROXMOX_NODE}/qemu/${PROXMOX_VMID}/agent/network-get-interfaces") || IFACES=""
+        AD_IP=$(echo "$IFACES" | jq -r '.data.result[]?["ip-addresses"][]? | select(.["ip-address-type"]=="ipv4" and (.["ip-address"] | startswith("127.") | not)) | .["ip-address"]' 2>/dev/null \
+          | head -n1)
+        [ -n "$AD_IP" ] && break
+        sleep 5
+      done
+      [ -n "$AD_IP" ] || { echo "Timed out waiting for the AD VM's IP address."; exit 1; }
+      echo "${AD_IP} ${AD_HOST}" >> /etc/hosts
+      # docker compose's extra_hosts for the `test` service interpolates AD_IP/AD_HOST
+      # from the environment, so they must be exported here, not just put in /etc/hosts.
+      export AD_IP
     - until ping -c 1 -W 1 "$AD_HOST"; do sleep 1; done
     - echo "Active Directory Windows VM is up"
     # Prepare for the tests
@@ -131,7 +152,9 @@ test-e2e-with-active-directory:
     - docker logs udm-rest-api >& udm-rest-api.log
     - docker compose down --volumes
     - echo "Shutting down Windows VM"
-    - ssh -i ${KVM_BUILD_SSH_KEY} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${KVM_USER}@${KVM_SERVER} "virsh destroy ${KVM_VM_NAME}"
+    - PVE_API="https://${PROXMOX_HOST}:443/api2/json"
+    - 'PVE_AUTH="Authorization: PVEAPIToken=${PROXMOX_API_TOKEN_ID}=${PROXMOX_API_TOKEN_SECRET}"'
+    - curl -sSk -f --connect-timeout 10 --header "${PVE_AUTH}" -X POST "${PVE_API}/nodes/${PROXMOX_NODE}/qemu/${PROXMOX_VMID}/status/stop"
   artifacts:
     paths:
       - ldap-server.log
